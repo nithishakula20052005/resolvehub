@@ -59,11 +59,35 @@ export class ResolveHubClient {
       headers['x-api-key'] = this.apiKey;
     }
 
-    const res = await fetch(url.toString(), {
-      method,
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), {
+        method,
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+    } catch (err) {
+      if (method.toUpperCase() === 'GET') {
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          res = await fetch(url.toString(), { method, headers });
+        } catch (retryErr) {
+          const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          throw new ResolveHubApiError(
+            `Unable to reach ResolveHub Backend API at ${this.baseUrl} (${msg}). Verify RESOLVEHUB_API_URL is set and the backend is awake.`,
+            503,
+            { success: false, error: msg }
+          );
+        }
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new ResolveHubApiError(
+          `Unable to reach ResolveHub Backend API at ${this.baseUrl} (${msg}). Verify RESOLVEHUB_API_URL is set and the backend is awake.`,
+          503,
+          { success: false, error: msg }
+        );
+      }
+    }
 
     const data = (await res.json()) as ApiResponse<T>;
     if (!res.ok) {

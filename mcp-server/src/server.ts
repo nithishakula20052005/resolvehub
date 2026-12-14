@@ -1,10 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { ResolveHubClient } from './apiClient.js';
 import { registerResolveHubTools } from './tools.js';
 
@@ -69,14 +67,11 @@ app.use(
 );
 app.use(express.json({ limit: '2mb' }));
 
-// Session store for stateful Streamable HTTP connections
-const transports = new Map<string, StreamableHTTPServerTransport>();
-
 app.get('/', (_req, res) => {
   res.json({
     success: true,
     name: 'ResolveHub MCP Server',
-    transport: 'Streamable HTTP',
+    transport: 'Streamable HTTP (stateless)',
     mcpEndpoint: '/mcp',
     healthEndpoint: '/health',
     tools: [
@@ -96,56 +91,29 @@ app.get('/health', (_req, res) => {
   res.json({
     success: true,
     service: 'ResolveHub MCP Server',
-    transport: 'streamable-http',
+    transport: 'streamable-http-stateless',
     endpoint: '/mcp',
     toolsCount: 8,
-    activeSessions: transports.size,
     backendApiUrl: process.env.RESOLVEHUB_API_URL || 'http://localhost:5000',
     timestamp: new Date().toISOString(),
   });
 });
 
-// Streamable HTTP POST handler (client -> server JSON-RPC)
+// Stateless Streamable HTTP POST handler (survives server restarts & free-tier sleep cleanly)
 app.post('/mcp', verifyBearerToken, async (req, res) => {
+  const mcpServer = createResolveHubMcpServer();
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+  });
+
+  res.on('close', () => {
+    transport.close().catch(() => {});
+    mcpServer.close().catch(() => {});
+  });
+
   try {
-    const sessionId = req.headers['mcp-session-id'] as string | undefined;
-
-    if (sessionId && transports.has(sessionId)) {
-      const transport = transports.get(sessionId)!;
-      await transport.handleRequest(req, res, req.body);
-      return;
-    }
-
-    if (!sessionId && isInitializeRequest(req.body)) {
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (newSessionId) => {
-          transports.set(newSessionId, transport);
-        },
-      });
-
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          transports.delete(transport.sessionId);
-        }
-      };
-
-      const mcpServer = createResolveHubMcpServer();
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res, req.body);
-      return;
-    }
-
-    // Also support stateless one-off calls if no session header & not initialize?
-    // Wait: per MCP Streamable HTTP spec, non-initialize requests without a valid session ID return 400.
-    res.status(400).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32000,
-        message: 'Bad Request: missing or invalid mcp-session-id header',
-      },
-      id: null,
-    });
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, req.body);
   } catch (err) {
     console.error('[ResolveHub MCP] Error handling POST /mcp:', err);
     if (!res.headersSent) {
@@ -161,10 +129,9 @@ app.post('/mcp', verifyBearerToken, async (req, res) => {
   }
 });
 
-// Streamable HTTP GET handler (SSE stream for server-initiated notifications)
-app.get('/mcp', verifyBearerToken, async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  if (!sessionId && req.headers.accept?.includes('text/html')) {
+// Browser-friendly status on GET /mcp, 405 JSON-RPC for stateless SSE probes per MCP spec
+app.get('/mcp', verifyBearerToken, (req, res) => {
+  if (req.headers.accept?.includes('text/html')) {
     res.status(200).json({
       success: true,
       service: 'ResolveHub MCP Server (Streamable HTTP)',
@@ -173,43 +140,29 @@ app.get('/mcp', verifyBearerToken, async (req, res) => {
     });
     return;
   }
-  if (!sessionId || !transports.has(sessionId)) {
-    res.status(400).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32000,
-        message: 'Invalid or missing mcp-session-id header',
-      },
-      id: null,
-    });
-    return;
-  }
-
-  const transport = transports.get(sessionId)!;
-  await transport.handleRequest(req, res);
+  res.status(405).json({
+    jsonrpc: '2.0',
+    error: {
+      code: -32000,
+      message: 'Method not allowed.',
+    },
+    id: null,
+  });
 });
 
-// Streamable HTTP DELETE handler (explicit session termination)
-app.delete('/mcp', verifyBearerToken, async (req, res) => {
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
-  if (!sessionId || !transports.has(sessionId)) {
-    res.status(400).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32000,
-        message: 'Invalid or missing mcp-session-id header',
-      },
-      id: null,
-    });
-    return;
-  }
-
-  const transport = transports.get(sessionId)!;
-  await transport.handleRequest(req, res);
+app.delete('/mcp', verifyBearerToken, (_req, res) => {
+  res.status(405).json({
+    jsonrpc: '2.0',
+    error: {
+      code: -32000,
+      message: 'Method not allowed.',
+    },
+    id: null,
+  });
 });
 
 app.listen(PORT, () => {
   console.log(
-    `[ResolveHub MCP] Streamable HTTP server listening on http://localhost:${PORT}/mcp`
+    `[ResolveHub MCP] Stateless Streamable HTTP server listening on http://localhost:${PORT}/mcp`
   );
 });
